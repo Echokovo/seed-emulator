@@ -54,6 +54,12 @@ If you do not have such an issue, please skip this step.
 
 ### Run Examples
 
+> This fork adds per-run isolation on top of upstream: container names, docker
+> network names, link subnets and published host ports are parameterized by the
+> `RUN_ID` / `SEED_PREFIX` / `SEED_HOST_PORT_*` variables, and the internet map is
+> off by default. See [docs/run_isolation.md](./docs/run_isolation.md) for the
+> deployment notes and the full list of differences.
+
 We have provided many examples in the [examples/](./examples/) folder. 
 Detailed explanations are provided the README file in each example folder.
 To run an example, do the following:
