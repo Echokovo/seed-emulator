@@ -5,6 +5,7 @@ from .Network import Network
 from .AddressAssignmentConstraint import AddressAssignmentConstraint
 from .Emulator import Emulator
 from .Configurable import Configurable
+from .RunIsolation import runIsolationEnabled, deriveIxPrefix
 from ipaddress import IPv4Network
 
 class InternetExchange(Printable, Configurable):
@@ -24,7 +25,10 @@ class InternetExchange(Printable, Configurable):
         @brief InternetExchange constructor.
 
         @param id ID (ASN) for the IX.
-        @param prefix (optional) prefix to use as peering LAN.
+        @param prefix (optional) prefix to use as peering LAN. If not set, a
+          /24 subnet of "10.{id}.0.0/24" is used, with the second octet rotated
+          by an offset derived from the injected SEED_PREFIX when this run is
+          isolated.
         @param aac (option) AddressAssignmentConstraint to use.
         @param create_rs (optional) create route server node for the IX or not.
           ( route servers are only relevant for BGP, thus the default is True. But RSes can be disabled for SCION)
@@ -35,7 +39,12 @@ class InternetExchange(Printable, Configurable):
         self.__id = id
 
         assert prefix != "auto" or self.__id <= 255, "can't use auto: id > 255"
-        network = IPv4Network(prefix) if prefix != "auto" else IPv4Network("10.{}.0.0/24".format(self.__id))
+        if prefix != "auto":
+            network = IPv4Network(prefix)
+        elif runIsolationEnabled():
+            network = deriveIxPrefix(self.__id)
+        else:
+            network = IPv4Network("10.{}.0.0/24".format(self.__id))
 
         self.__name = 'ix{}'.format(str(self.__id))
         self.__net = Network(self.__name, NetworkType.InternetExchange, network, aac, False)

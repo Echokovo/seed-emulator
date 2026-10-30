@@ -13,7 +13,7 @@ from .Configurable import Configurable
 from .enums import NetworkType
 from .Visualization import Vertex
 from ipaddress import IPv4Address, IPv4Interface
-from typing import List, Dict, Set, Tuple, Optional
+from typing import List, Dict, Set, Tuple, Optional, Union
 from string import ascii_letters
 from random import choice
 from .BaseSystem import BaseSystem
@@ -229,7 +229,7 @@ class Node(Printable, Registrable, Configurable, Vertex, Customizable):
     __docker_cmds: List[str]
     __start_commands: List[Tuple[str, bool]]
     __post_config_commands: List[Tuple[str, bool]]
-    __ports: List[Tuple[int, int, str]]
+    __ports: List[Tuple[Union[int, str], int, str]]
     __privileged: bool
 
     __configured: bool
@@ -440,11 +440,18 @@ class Node(Printable, Registrable, Configurable, Vertex, Customizable):
 
         return self.__name_servers
 
-    def addPort(self, host: int, node: int, proto: str = 'tcp') -> Node:
+    def addPort(self, host: Union[int, str], node: int, proto: str = 'tcp') -> Node:
         """!
         @brief Add port forwarding.
 
-        @param host port of the host.
+        The host port may also be a compose variable reference such as
+        "${SEED_HOST_PORT_BASE}" or "${SEED_HOST_PORT_1}". It is rendered into
+        the compose file verbatim, so one rendered artifact can be started under
+        a different host port range without rendering again. compose performs no
+        arithmetic: compute offsets (BASE + n) in the run script and reference
+        the resulting variable here.
+
+        @param host port of the host, or a compose variable reference.
         @param node port of the node.
         @param proto protocol.
 
@@ -454,7 +461,7 @@ class Node(Printable, Registrable, Configurable, Vertex, Customizable):
 
         return self
 
-    def addPortForwarding(self, host: int, node: int, proto:str = 'tcp') -> Node:
+    def addPortForwarding(self, host: Union[int, str], node: int, proto:str = 'tcp') -> Node:
         """!
         @brief Achieves the same as the addPort function.
         @brief Keeping addPort to avoid breaking other examples.
@@ -462,7 +469,7 @@ class Node(Printable, Registrable, Configurable, Vertex, Customizable):
         """
         self.__ports.append((host, node, proto))
 
-    def getPorts(self) -> List[Tuple[int, int, str]]:
+    def getPorts(self) -> List[Tuple[Union[int, str], int, str]]:
         """!
         @brief Get port forwardings.
 

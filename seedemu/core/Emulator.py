@@ -3,6 +3,7 @@ from seedemu.core.enums import NetworkType, NodeRole
 from .ExternalConnectivityProvider import ExternalConnectivityProvider
 from .Merger import Mergeable, Merger
 from .Registry import Registry, Registrable, Printable
+from .RunIsolation import DEFAULT_SERVICE_NET_PREFIX, runIsolationEnabled, deriveServiceNetPrefix
 from .Network import Network
 from seedemu import core
 from typing import Dict, Set, Tuple, List
@@ -91,12 +92,14 @@ class Emulator:
     __service_net_prefix: str
     __ecp: ExternalConnectivityProvider
 
-    def __init__(self, serviceNetworkPrefix: str = '192.168.66.0/24'):
+    def __init__(self, serviceNetworkPrefix: str = DEFAULT_SERVICE_NET_PREFIX):
         """!
         @brief Construct a new emulation.
 
         @param serviceNetworkPrefix (optional) service network prefix for this
-        emulator. A service network is a network that does not take part in the
+        emulator. When the run is isolated (SEED_PREFIX injected) and the default
+        is used, a prefix derived from SEED_PREFIX takes its place.
+        A service network is a network that does not take part in the
         emulation, and provide access between the emulation nodes and the host
         node. Service network will not be created unless some layer/service/as
         asks for it.
@@ -330,7 +333,11 @@ class Emulator:
         @returns service network.
         """
         if self.__service_net == None:
-            self.__service_net = self.__registry.register('seedemu', 'net', '000_svc', Network('000_svc', NetworkType.Bridge, IPv4Network(self.__service_net_prefix), direct = False))
+            svcPrefix = self.__service_net_prefix
+            if runIsolationEnabled() and svcPrefix == DEFAULT_SERVICE_NET_PREFIX:
+                svcPrefix = str(deriveServiceNetPrefix())
+                self.__log('run is isolated: using for-service network prefix {}'.format(svcPrefix))
+            self.__service_net = self.__registry.register('seedemu', 'net', '000_svc', Network('000_svc', NetworkType.Bridge, IPv4Network(svcPrefix), direct = False))
 
         return self.__service_net
 

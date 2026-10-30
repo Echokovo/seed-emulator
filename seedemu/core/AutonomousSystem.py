@@ -8,6 +8,7 @@ from .Node import Node, Router, ROUTER_BGP_ROLE_EDGE
 from .Scope import ScopeTier, Scope
 from .Emulator import Emulator
 from .Configurable import Configurable
+from .RunIsolation import runIsolationEnabled, deriveAsSubnetBlock, subnetPoolShift
 from .Customizable import Customizable
 from .Node import promote_to_real_world_router
 from ipaddress import IPv4Network
@@ -80,7 +81,7 @@ class AutonomousSystem(Printable, Graphable, Configurable, Customizable):
         self.__routers = {}
         self.__nets = {}
         self.__asn = asn
-        self.__subnets = None if asn > 255 else list(IPv4Network(subnetTemplate.format(asn)).subnets(new_prefix = 24))
+        self.__subnets = None if asn > 255 else self.__buildSubnetPool(asn, subnetTemplate)
         self.__name_servers = []
         self.__clusters = {}
         self.__ibgp_mode = IBGP_MODE_FULL_MESH
@@ -89,6 +90,30 @@ class AutonomousSystem(Printable, Graphable, Configurable, Customizable):
         self.__core_forwarding = CORE_FORWARDING_PLAIN_IP
         self.__ospf_mode = OSPF_MODE_LEGACY
         self.__ospf_mode_explicit = False
+
+    def __buildSubnetPool(self, asn: int, subnetTemplate: str) -> List[IPv4Network]:
+        """!
+        @brief Build the pool of subnets used by createNetwork(prefix = "auto").
+
+        Without a run prefix this is the upstream layout: a /16 per AS, split
+        into /24 subnets used in ascending order. With a run prefix the /16 is
+        rotated by an offset derived from the prefix and the subnets are shifted
+        by a second offset, so two runs of the same topology use disjoint pools.
+
+        @param asn ASN of this AS.
+        @param subnetTemplate subnet template configured for this AS.
+
+        @returns list of subnets.
+        """
+        template = IPv4Network(subnetTemplate.format(asn))
+
+        if not runIsolationEnabled() or template.prefixlen != 16:
+            return list(template.subnets(new_prefix = 24))
+
+        pool = list(deriveAsSubnetBlock(asn, subnetTemplate).subnets(new_prefix = 24))
+        shift = subnetPoolShift(len(pool))
+
+        return pool[shift:] + pool[:shift]
 
     def setIbgpMode(self, mode: str) -> AutonomousSystem:
         """!

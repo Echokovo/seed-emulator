@@ -1,14 +1,15 @@
 from __future__ import annotations
 from seedemu.core.Emulator import Emulator
 from seedemu.core import Node, Network, Compiler, BaseSystem, BaseOption, Scope, ScopeType, ScopeTier, OptionHandling, BaseVolume, OptionMode
+from seedemu.core.RunIsolation import RUN_ID_ENV, SEED_PREFIX_ENV, getRunId, getSeedPrefix
 from seedemu.core.enums import NodeRole, NetworkType
 from .DockerImage import DockerImage
 from .DockerImageConstant import *
-from typing import Dict, Generator, List, Set, Tuple
+from typing import Dict, Generator, List, Optional, Set, Tuple, Union
 from hashlib import md5
 from functools import cmp_to_key
 from os import mkdir, chdir
-from re import sub
+from re import sub, compile
 from ipaddress import IPv4Network, IPv4Address
 from shutil import copyfile
 import json
@@ -177,7 +178,7 @@ DockerCompilerFileTemplates['compose_service_network_address'] = """\
 
 DockerCompilerFileTemplates['compose_network'] = """\
     {netId}:
-        driver_opts:
+{dockerName}        driver_opts:
             com.docker.network.driver.mtu: {mtu}
         ipam:
             config:
@@ -457,6 +458,58 @@ DockerCompilerFileTemplates['local_image'] = """\
 #             self.__software.add(soft)
 
 
+# Compose variable references in generated names are kept verbatim, so a
+# rendered artifact points at the values injected at start time instead of
+# freezing them. See _protectComposeVars.
+_COMPOSE_VAR_RE = compile(r'\$\{[^}]*\}')
+_COMPOSE_VAR_TOKEN = '_SEEDV1COMPOSEVAR{}_'
+
+
+def _protectComposeVars(name: str) -> Tuple[str, List[str]]:
+    """!
+    @brief Replace compose variable references by tokens that survive name
+    sanitization.
+
+    @param name raw name, may contain "${VAR}" references.
+
+    @returns tuple of the name with references replaced and the references.
+    """
+    refs: List[str] = []
+
+    def stash(match):
+        refs.append(match.group(0))
+        return _COMPOSE_VAR_TOKEN.format(len(refs) - 1)
+
+    return _COMPOSE_VAR_RE.sub(stash, name), refs
+
+
+def _restoreComposeVars(name: str, refs: List[str]) -> str:
+    """!
+    @brief Replace the tokens left by _protectComposeVars by the references.
+
+    @param name sanitized name.
+    @param refs references to restore.
+
+    @returns name with variable references.
+    """
+    for i, ref in enumerate(refs):
+        name = name.replace(_COMPOSE_VAR_TOKEN.format(i), ref)
+
+    return name
+
+
+class _NamingFields(dict):
+    """!
+    @brief Field mapping for node naming schemes.
+
+    Unknown fields are kept verbatim, so a scheme may carry compose variable
+    references such as "${RUN_ID}" next to the documented fields.
+    """
+
+    def __missing__(self, key: str) -> str:
+        return '{' + key + '}'
+
+
 class Docker(Compiler):
     """!
     @brief The Docker compiler class.
@@ -495,14 +548,14 @@ class Docker(Compiler):
     def __init__(
         self,
         platform:Platform = Platform.AMD64,
-        namingScheme: str = "as{asn}{role}-{displayName}-{primaryIp}",
+        namingScheme: Optional[str] = None,
         selfManagedNetwork: bool = False,
         dummyNetworksPool: str = '10.128.0.0/9',
         dummyNetworksMask: int = 24,
-        internetMapEnabled: bool = True,
-        internetMapPort: int = 8080,
+        internetMapEnabled: bool = False,
+        internetMapPort: Union[int, str] = 8080,
         etherViewEnabled: bool = False,
-        etherViewPort: int = 5000,
+        etherViewPort: Union[int, str] = 5000,
         clientHideServiceNet: bool = True,
         option_handling: OptionHandling = OptionHandling.CREATE_SEPARATE_ENV_FILE
     ):
@@ -512,9 +565,14 @@ class Docker(Compiler):
         @param platform (optional) node cpu architecture Default to Platform.AMD64
         @param namingScheme (optional) node naming scheme. Available variables
         are: {asn}, {role} (r - router, h - host, rs - route server), {name},
-        {primaryIp} and {displayName}. {displayName} will automatically fall
-        back to {name} if
-        Default to as{asn}{role}-{displayName}-{primaryIp}.
+        {primaryIp}, {displayName} and {runId}. {displayName} will automatically
+        fall back to {name} if not set. {runId} renders as "${RUN_ID}": compose
+        substitutes the run id injected at start time, so the same rendered
+        artifact can be started under another run id. Compose variable
+        references written out directly (e.g. "${RUN_ID}-as{asn}") are kept
+        verbatim as well. When unset, the scheme is "${RUN_ID}-as{asn}{role}-
+        {displayName}-{primaryIp}" if a run id was injected (RUN_ID set), and the
+        upstream "as{asn}{role}-{displayName}-{primaryIp}" otherwise.
         @param selfManagedNetwork (optional) use self-managed network. Enable
         this to manage the network inside containers instead of using docker's
         network management. This works by first assigning "dummy" prefix and
@@ -532,10 +590,12 @@ class Docker(Compiler):
         Default to False. Note that the seedemu internetMap allows unauthenticated
         access to all nodes, which can potentially allow root access to the
         emulator host. Only enable seedemu in a trusted network.
-        @param internetMapPort (optional) set seedemu internetMap port. Default to 8080.
+        @param internetMapPort (optional) set seedemu internetMap port. May be a
+        compose variable reference. Default to 8080.
         @param etherViewEnabled (optional) set if seedemu EtherView should be enabled.
         Default to False.
-        @param etherViewPort (optional) set seedemu EtherView port. Default to 5000.
+        @param etherViewPort (optional) set seedemu EtherView port. May be a
+        compose variable reference. Default to 5000.
         @param clientHideServiceNet (optional) hide service network for the
         client map by not adding metadata on the net. Default to True.
         """
@@ -543,7 +603,7 @@ class Docker(Compiler):
         self.__networks = ""
         self.__services = ""
         self.__custom_services = ""
-        self.__naming_scheme = namingScheme
+        self.__naming_scheme = namingScheme if namingScheme != None else self.__defaultNamingScheme()
         self.__self_managed_network = selfManagedNetwork
         self.__dummy_network_pool = IPv4Network(dummyNetworksPool).subnets(new_prefix = dummyNetworksMask)
 
@@ -1011,20 +1071,41 @@ class Docker(Compiler):
         return 'COPY {} {}\n'.format(staged_path, path)
 
 
+    def __defaultNamingScheme(self) -> str:
+        """!
+        @brief Get the naming scheme used when the caller did not pick one.
+
+        A container name prefixed by the injected run id is only usable when a
+        run id is injected, so the upstream scheme stays in place otherwise.
+
+        @returns naming scheme.
+        """
+        if getRunId() == '':
+            return 'as{asn}{role}-{displayName}-{primaryIp}'
+
+        return '${' + RUN_ID_ENV + '}-as{asn}{role}-{displayName}-{primaryIp}'
+
     def _getComposeNodeName(self, node: Node) -> str:
         """!
         @brief Given a node, compute its final container_name, as it will be
         known in the docker-compose file.
+
+        Compose variable references in the naming scheme are preserved, so the
+        default scheme yields a container name that docker uniquifies per run
+        with the run id injected at start time.
         """
-        name = self.__naming_scheme.format(
+        name = self.__naming_scheme.format_map(_NamingFields(
             asn = node.getAsn(),
             role = self._nodeRoleToString(node.getRole()),
             name = node.getName(),
             displayName = node.getDisplayName() if node.getDisplayName() != None else node.getName(),
-            primaryIp = node.getInterfaces()[0].getAddress()
-        )
+            primaryIp = node.getInterfaces()[0].getAddress(),
+            runId = '${' + RUN_ID_ENV + '}'
+        ))
 
-        return sub(r'[^a-zA-Z0-9_.-]', '_', name)
+        (name, refs) = _protectComposeVars(name)
+
+        return _restoreComposeVars(sub(r'[^a-zA-Z0-9_.-]', '_', name), refs)
 
     def _getRealNodeName(self, node: Node) -> str:
         """!
@@ -1042,6 +1123,26 @@ class Docker(Compiler):
           net_prefix = self._contextToPrefix(netscope, 'net')
           if net.getType() == NetworkType.Bridge: net_prefix = ''
           return '{}{}'.format(net_prefix, net.getName())
+
+    def _getDockerNetName(self, net: Network) -> str:
+        """!
+        @brief Computes the name entry of a network in the compose file.
+
+        The compose network key stays the stable node/scope derived name and is
+        scoped by the compose project. When a run prefix was injected, the
+        docker network name carries it as a compose variable, so runs sharing a
+        daemon never share a network name without rendering again. Without a run
+        prefix no name entry is emitted and the network stays project scoped, as
+        upstream does.
+
+        @param net net object.
+
+        @returns name entry for the compose file, empty if unnamed.
+        """
+        if getSeedPrefix() == '':
+            return ''
+
+        return '        name: ${' + SEED_PREFIX_ENV + '}-' + self._getRealNetName(net) + '\n'
 
     def _getComposeServicePortList(self, node: Node) -> str:
         """!
@@ -1394,10 +1495,34 @@ class Docker(Compiler):
 
         return DockerCompilerFileTemplates['compose_network'].format(
             netId = self._getRealNetName(net),
+            dockerName = self._getDockerNetName(net),
             prefix = net.getAttribute('dummy_prefix') if self.__self_managed_network and net.getType() != NetworkType.Bridge else net.getPrefix(),
             mtu = net.getMtu(),
             labelList = self._getNetMeta(net)
         )
+
+    def _checkNetOverlap(self, seen: List[Tuple[str, IPv4Network]], net: Network) -> None:
+        """!
+        @brief Warn when two rendered networks share address space.
+
+        Docker refuses to create a pool that overlaps an existing one, so an
+        overlap is reported while compiling instead of when starting the
+        emulation. Self-managed networks are attached through dummy prefixes and
+        are not checked.
+
+        @param seen names and prefixes of the networks compiled so far.
+        @param net network being compiled.
+        """
+        if self.__self_managed_network and net.getType() != NetworkType.Bridge:
+            return
+
+        prefix = net.getPrefix()
+
+        for (otherName, otherPrefix) in seen:
+            if prefix.overlaps(otherPrefix):
+                self._log('WARNING: network {} ({}) overlaps network {} ({}); docker will refuse to create the overlapping pool'.format(net.getName(), prefix, otherName, otherPrefix))
+
+        seen.append((net.getName(), prefix))
 
     def generateEnvFile(self, scope: Scope, dir_prefix: str = '/'):
         """!
@@ -1466,11 +1591,13 @@ class Docker(Compiler):
 
         el_host = cl_host = ''
         beaconNetwork = gEthNetwork = ''
+        renderedNetPrefixes: List[Tuple[str, IPv4Network]] = []
 
         for ((scope, type, name), obj) in registry.getAll().items():
             if type == 'net':
                 self._log('creating network: {}/{}...'.format(scope, name))
                 self.__networks += self._compileNet(obj)
+                self._checkNetOverlap(renderedNetPrefixes, obj)
 
         for ((scope, type, name), obj) in registry.getAll().items():
             if type == 'rnode':
