@@ -14,6 +14,7 @@ from ipaddress import IPv4Network, IPv4Address
 from shutil import copyfile
 import json
 from yaml import dump
+from shlex import quote as shell_quote
 
 SEEDEMU_INTERNET_MAP_IMAGE='handsonsecurity/seedemu-internetmap:2.0'
 
@@ -32,6 +33,37 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 DockerCompilerFileTemplates['start_script'] = """\
 #!/bin/bash
+_sysctl_current() {{
+    cat "$1" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+}}
+
+_sysctl_ensure_path() {{
+    _sysctl_path="$1"
+    _sysctl_value="$2"
+    if [ "$(_sysctl_current "$_sysctl_path")" = "$_sysctl_value" ]; then
+        return 0
+    fi
+    if printf '%s\\n' "$_sysctl_value" > "$_sysctl_path" 2>/dev/null; then
+        return 0
+    fi
+    echo "warning: unable to set $_sysctl_path=$_sysctl_value (current='$(_sysctl_current "$_sysctl_path")'); /proc/sys may be read-only" >&2
+    return 0
+}}
+
+_sysctl_ensure_key() {{
+    _sysctl_key="$1"
+    _sysctl_value="$2"
+    _sysctl_path="/proc/sys/$(printf '%s' "$_sysctl_key" | tr . /)"
+    if [ "$(_sysctl_current "$_sysctl_path")" = "$_sysctl_value" ]; then
+        return 0
+    fi
+    if sysctl -w "$_sysctl_key=$_sysctl_value" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "warning: unable to set $_sysctl_key=$_sysctl_value (current='$(_sysctl_current "$_sysctl_path")'); /proc/sys may be read-only" >&2
+    return 0
+}}
+
 {startCommands}
 echo "ready! run 'docker exec -it $HOSTNAME /bin/zsh' to attach to this node" >&2
 {buildtime_sysctl}
@@ -133,10 +165,9 @@ DockerCompilerFileTemplates['compose_service'] = """\
         depends_on:
             - {dependsOn}
         cap_add:
-            - ALL
-{sysctls}
-        privileged: true
-        networks:
+            - NET_ADMIN
+            - NET_RAW
+{sysctls}        networks:
 {networks}{ports}{volumes}
         labels:
 {labelList}
@@ -144,9 +175,8 @@ DockerCompilerFileTemplates['compose_service'] = """\
         {environment}
 """
 
-DockerCompilerFileTemplates['compose_sysctl'] =  """
+DockerCompilerFileTemplates['compose_sysctl'] = """\
         sysctls:
-
 """
 
 DockerCompilerFileTemplates['compose_label_meta'] = """\
@@ -1297,21 +1327,30 @@ class Docker(Compiler):
                 (except for custom named interfaces such as 'net0' which would still go to /start.sh
                 because they simply don't exist yet once the container starts up
                 and /interface_setup hasn't been called yet )
+
+                Every write is wrapped by the read-only safe helpers defined in
+                the start script template: the current value is read first and
+                the write is skipped if it already matches; a failed write on a
+                read-only /proc/sys only emits a warning and never aborts startup.
         """
         set_flags = []
+
+        def ensure_path(path: str, value) -> None:
+            set_flags.append(f'_sysctl_ensure_path {shell_quote(path)} {shell_quote(str(value))}')
+
+        def ensure_key(key: str, value: str) -> None:
+            set_flags.append(f'_sysctl_ensure_key {shell_quote(key)} {shell_quote(value)}')
+
         rp_opt = node.getOption('sysctl_netipv4_conf_rp_filter')
-        for k, v in rp_opt.value.items():
-            # custom interfaces are always BUILD_TIME
-            if k not in ['all', 'default']:
-                rp_filter = f'echo {int(v)} > /proc/sys/net/ipv4/conf/{k}/rp_filter'
-                set_flags.append(rp_filter)
-            elif rp_opt.mode == OptionMode.BUILD_TIME:
-                # flags for 'all' and 'default' interfaces
-                # could be set in docker-compose.yml already if OptionMode is RUNTIME
-                rp_filter = f'echo {int(v)} > /proc/sys/net/ipv4/conf/{k}/rp_filter'
-                set_flags.append(rp_filter)
-
-
+        if rp_opt:
+            for k, v in rp_opt.value.items():
+                # custom interfaces are always BUILD_TIME
+                if k not in ['all', 'default']:
+                    ensure_path(f'/proc/sys/net/ipv4/conf/{k}/rp_filter', int(v))
+                elif rp_opt.mode == OptionMode.BUILD_TIME:
+                    # flags for 'all' and 'default' interfaces
+                    # could be set in docker-compose.yml already if OptionMode is RUNTIME
+                    ensure_path(f'/proc/sys/net/ipv4/conf/{k}/rp_filter', int(v))
 
         if opts := node.getScopedOptions(prefix='sysctl'):
             for o, _ in opts:
@@ -1319,9 +1358,17 @@ class Docker(Compiler):
                     # then its already set in docker-compose.yml
                     continue
                 if o.fullname() == 'sysctl_netipv4_conf_rp_filter': continue
-                for s in repr(o).split('\n'):
-                   set_flags.append(f'sysctl -w {s.strip()} > /dev/null 2>&1')
-
+                rendered = o.repr_build_time()
+                if rendered is None:
+                    rendered = repr(o)
+                for s in rendered.split('\n'):
+                    s = s.strip()
+                    if not s or '=' not in s: continue
+                    key, value = s.split('=', 1)
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                        value = value[1:-1]
+                    ensure_key(key.strip(), value)
 
         return '\n'.join(set_flags)
 
@@ -1367,24 +1414,33 @@ class Docker(Compiler):
                     in docker-compose.yml file
             @note sysctl flags which are set in the docker-compose.yml file
                 can be changed, without having to recompile any images and
-                thus correspond to OptionMode.RUN_TIME
+                thus correspond to OptionMode.RUN_TIME.
+
+                Global sysctls (including net.ipv4.conf.{all,default}.*) must be
+                delivered through HostConfig.Sysctls: /proc/sys is mounted
+                read-only in a container without privileged. Interface-specific
+                rp_filter values (e.g. net0) stay in /start.sh because those
+                interfaces only get their final name after /interface_setup.
         """
-        opt_keyvals = [] # 'repr' of all sysctl options set on this node i.e. : '- net.ipv4.ip_forwarding = 0'
-        #TODO: check if option mode is runtime
-        # if not the setting of this option should go to the /start.sh script (BUILD_TIME)
-        # Also interfaces other than 'all'|'default' cant go in the docker-compose.yml file
-        # because they only exist under this name once the /interface_setup script has run
-        # and renamed them to their final/expected names i.e. 'net0'
+        opt_keyvals = [] # entries like '- net.ipv4.ip_forward=1'
         if opts := node.getScopedOptions(prefix='sysctl'):
             for o, _ in opts:
-                if o.mode == OptionMode.RUN_TIME:
-                    if (val := o.repr_runtime()) != None:
-                        for s in val.split('\n'):
-                            opt_keyvals.append(f'- {s.strip()}')
-                    else:
-                        opt_keyvals.append(repr(o))
+                is_rp_filter = o.fullname() == 'sysctl_netipv4_conf_rp_filter'
+                # rp_filter all/default are always safe in compose sysctls;
+                # interface-specific keys are filtered out by repr_runtime().
+                if o.mode != OptionMode.RUN_TIME and not is_rp_filter:
+                    continue
+                val = o.repr_runtime()
+                if val is None:
+                    val = repr(o)
+                for s in val.split('\n'):
+                    s = s.strip()
+                    if s:
+                        opt_keyvals.append(f'- {s}')
         if len(opt_keyvals) > 0:
-            return DockerCompilerFileTemplates['compose_sysctl'] + '           ' + '\n           '.join( opt_keyvals )
+            return DockerCompilerFileTemplates['compose_sysctl'] + ''.join(
+                f'            {entry}\n' for entry in opt_keyvals
+            )
         else:
             return ''
 
@@ -1422,7 +1478,10 @@ class Docker(Compiler):
             except TypeError:
                 return 0
 
-        scopts = node.getScopedRuntimeOptions()
+        scopts = [
+            (o, s) for o, s in node.getScopedRuntimeOptions()
+            if not o.fullname().startswith('sysctl')
+        ]
 
         if self.__option_handling == OptionHandling.DIRECT_DOCKER_COMPOSE:
             keyval_list = map(lambda x: f'- {x.name.upper()}={x.value}', [ o for o,s in scopts] )

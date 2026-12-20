@@ -18,6 +18,9 @@ class SysctlOpts(BaseOptionGroup):
                 """
                 return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
             @classmethod
+            def defaultMode(cls):
+                return OptionMode.RUN_TIME
+            @classmethod
             def default(cls):
                 return True
             def __repr__(self):
@@ -58,6 +61,10 @@ class SysctlOpts(BaseOptionGroup):
 
                     """
                     return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
+
+                @classmethod
+                def defaultMode(cls):
+                    return OptionMode.RUN_TIME
 
                 def all(self) -> bool:
                     return self._mutable_value.get('all', False)
@@ -134,6 +141,9 @@ class SysctlOpts(BaseOptionGroup):
                 def supportedModes(cls) -> OptionMode:
                     return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
                 @classmethod
+                def defaultMode(cls):
+                    return OptionMode.RUN_TIME
+                @classmethod
                 def default(cls):
                     return 4000
                 def __repr__(self):
@@ -154,6 +164,9 @@ class SysctlOpts(BaseOptionGroup):
                 @classmethod
                 def supportedModes(cls) -> OptionMode:
                     return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
+                @classmethod
+                def defaultMode(cls):
+                    return OptionMode.RUN_TIME
                 @classmethod
                 def default(cls):
                     return 4000
@@ -223,11 +236,18 @@ class SysctlOpts(BaseOptionGroup):
             def supportedModes(cls) -> OptionMode:
                 return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
             @classmethod
+            def defaultMode(cls):
+                return OptionMode.RUN_TIME
+            @classmethod
             def default(cls):
                 # (4096, 87380,)
                 return (4096, 131072, 6291456)# again my laptop's values
             def __repr__(self):
                    return f'net.ipv4.tcp_rmem="{self.value[0]} {self.value[1]} {self.value[2]}"'
+            def repr_runtime(self):
+                return f'net.ipv4.tcp_rmem={self.value[0]} {self.value[1]} {self.value[2]}'
+            def repr_build_time(self):
+                return self.repr_runtime()
 
         class wmem(Option):
             """
@@ -253,8 +273,15 @@ class SysctlOpts(BaseOptionGroup):
             def supportedModes(cls) -> OptionMode:
                 return OptionMode.BUILD_TIME|OptionMode.RUN_TIME
             @classmethod
+            def defaultMode(cls):
+                return OptionMode.RUN_TIME
+            @classmethod
             def default(cls):
                 return (4096, 16384, 4194304)
             def __repr__(self):
                    return f'net.ipv4.tcp_wmem="{self.value[0]} {self.value[1]} {self.value[2]}"'
+            def repr_runtime(self):
+                return f'net.ipv4.tcp_wmem={self.value[0]} {self.value[1]} {self.value[2]}'
+            def repr_build_time(self):
+                return self.repr_runtime()
 

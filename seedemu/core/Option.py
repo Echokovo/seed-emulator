@@ -178,7 +178,7 @@ class Option(BaseOption):
 
         self._mutable_value = value if value != None else cls.default()
         self._mutable_mode = None
-        if not mode in [ OptionMode.BUILD_TIME, None]:
+        if mode is not None:
             assert mode in self.supportedModes(), f'unsupported mode for option {key.upper()}'
             self._mutable_mode = mode
 

@@ -201,6 +201,11 @@ class Routing(Layer):
         # addBuildCommand and addSoftware lines are needed when user wants to use custom image.
         node.addBuildCommand('mkdir -p /usr/share/doc/bird2/examples/')
         node.addBuildCommand('touch /usr/share/doc/bird2/examples/bird.conf')
+        # /etc/bird is 0750 bird:bird in the router image. A container running
+        # with cap_drop ALL (only NET_ADMIN/NET_RAW) has no DAC_OVERRIDE, so
+        # root cannot traverse it or read the rendered bird.conf copied by the
+        # compiler. Make the config readable after all files are in place.
+        node.addBuildCommandAtEnd('chmod 755 /etc/bird && chmod 644 /etc/bird/bird.conf')
         node.addSoftware('bird2')
 
         self._ensureRouterBaseSystem(node)
