@@ -71,12 +71,29 @@ def test_regular_nodes_use_least_privilege_and_compose_sysctls(tmp_path: Path):
     compose = yaml.safe_load(raw)
 
     assert "privileged" not in raw
-    for service in compose["services"].values():
-        if "cap_add" not in service:
-            continue
+    assert "cap_add: ALL" not in raw
+    expected_caps = [
+        "NET_ADMIN",
+        "NET_RAW",
+        "NET_BIND_SERVICE",
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ]
+    regular_services = [
+        service for service in compose["services"].values()
+        if "cap_add" in service
+    ]
+    assert regular_services
+    for service in regular_services:
         assert service.get("privileged") is None
-        assert service["cap_add"] == ["NET_ADMIN", "NET_RAW"]
+        assert service.get("cap_drop") == ["ALL"]
+        assert service["cap_add"] == expected_caps
         assert "ALL" not in service["cap_add"]
+        assert not ({"SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "BPF"} & set(service["cap_add"]))
 
     for node_dir in ("hnode_150_web", "brdnode_150_router0", "rs_ix_ix100"):
         service = compose["services"][node_dir]

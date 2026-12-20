@@ -164,9 +164,18 @@ DockerCompilerFileTemplates['compose_service'] = """\
         container_name: {nodeName}
         depends_on:
             - {dependsOn}
+        cap_drop:
+            - ALL
         cap_add:
             - NET_ADMIN
             - NET_RAW
+            - NET_BIND_SERVICE
+            - CHOWN
+            - DAC_OVERRIDE
+            - FOWNER
+            - SETUID
+            - SETGID
+            - KILL
 {sysctls}        networks:
 {networks}{ports}{volumes}
         labels:
